@@ -24,6 +24,7 @@ See: https://github.com/TauricResearch/TradingAgents/issues/557
 See: https://github.com/TauricResearch/TradingAgents/issues/796
 """
 
+import logging
 from datetime import datetime, timedelta
 
 from langchain_core.messages import AIMessage
@@ -41,6 +42,8 @@ from kairos.reasoning.agents.utils.structured import (
 )
 from kairos.reasoning.dataflows.reddit import fetch_reddit_posts
 from kairos.reasoning.dataflows.stocktwits import fetch_stocktwits_messages
+
+logger = logging.getLogger(__name__)
 
 
 def _seven_days_back(trade_date: str) -> str:
@@ -66,7 +69,14 @@ def create_sentiment_analyst(llm):
         # Pre-fetch all three sources. Each fetcher degrades gracefully and
         # returns a string (no exceptions surface from here), so the LLM
         # always sees something — either real data or a clear placeholder.
-        news_block = get_news.func(ticker, start_date, end_date)
+        # StockTwits/Reddit guard themselves internally; get_news does not —
+        # non-yfinance vendors (e.g. alpha_vantage) can raise rate-limit /
+        # network errors — so we guard the call here to honor the contract.
+        try:
+            news_block = get_news.func(ticker, start_date, end_date)
+        except Exception as exc:
+            logger.warning("News fetch failed for %s: %s", ticker, exc)
+            news_block = f"<news unavailable: {type(exc).__name__}>"
         stocktwits_block = fetch_stocktwits_messages(ticker, limit=30)
         reddit_block = fetch_reddit_posts(ticker)
 
