@@ -4,12 +4,21 @@ from __future__ import annotations
 
 import json
 
+import numpy as np
 import pytest
 
+from kairos.perception.execution.risk import RiskGate
+from kairos.perception.execution.simulator import run_backtest
 from kairos.perception.schema import N_LEVELS
+from kairos.perception.strategy.avellaneda import AvellanedaStoikovMaker
 from kairos.perception.synthetic.generate import generate
 from kairos.perception.web import build as web_build
-from kairos.perception.web.build import WEB_DIR, build_dashboard_data, write_bundle
+from kairos.perception.web.build import (
+    WEB_DIR,
+    _align_to_rows,
+    build_dashboard_data,
+    write_bundle,
+)
 
 
 def _reference_snap_fields(df):
@@ -98,3 +107,54 @@ def test_snapshots_bit_identical_to_per_row_reference():
             got = [{k: s[k] for k in ("mid", "bpx", "bsz", "apx", "asz", "cxl", "tf")}
                    for s in d["snapshots"]]
             assert json.dumps(got) == json.dumps(ref), f"seed={seed} n={n}"
+
+
+@pytest.mark.parametrize("good, expect", [
+    ([True, True, True], [10.0, 20.0, 30.0]),                 # nothing skipped → 1:1
+    ([True, False, True], [10.0, 10.0, 20.0]),                # middle skip carries fwd
+    ([False, True, True], [0.0, 10.0, 20.0]),                 # leading skip → 0.0
+    ([True, True, False], [10.0, 20.0, 20.0]),                # trailing skip carries fwd
+    ([False, False, True], [0.0, 0.0, 10.0]),                 # consecutive leading skips
+])
+def test_align_to_rows_scatters_and_carries_forward(good, expect):
+    """Every direction of skip: a per-finite-row curve re-expands to one value per
+    df row, carrying the last mark across skips (leading skips → 0.0), so the result
+    is len(good) long and index-aligned with the snapshots."""
+    curve = [10.0, 20.0, 30.0][:sum(good)]
+    assert _align_to_rows(curve, np.array(good)) == expect
+
+
+def test_pnl_inventory_stay_aligned_after_non_finite_snapshot(monkeypatch):
+    """A non-finite book row makes run_backtest's pnl/inv curves one element SHORTER
+    than len(df) (it skips the corrupt row before marking). The dashboard must still
+    pair snapshot i with pnl[i]/inv[i]: the corrupt row carries the prior mark
+    forward, nothing after it shifts, and the last row is not a spurious 0.0."""
+    orig = generate
+
+    def _with_nan_mid(n_steps=500, seed=4):
+        df = orig(n_steps=n_steps, seed=seed).copy()
+        df.loc[df.index[5], "mid"] = np.nan   # one-sided/NaN book, as on real Bybit
+        return df
+
+    monkeypatch.setattr(web_build, "generate", _with_nan_mid)
+    snaps = build_dashboard_data(n=20, seed=4)["snapshots"]
+
+    # No row dropped: the corrupt snapshot still renders (mid NaN), pnl/inv aligned.
+    assert len(snaps) == 20
+
+    df = _with_nan_mid(n_steps=20, seed=4)
+    bt = run_backtest(df, AvellanedaStoikovMaker(), RiskGate())
+    good = np.isfinite(df[["mid", "bid_px_0", "ask_px_0"]].to_numpy()).all(axis=1)
+    assert len(bt["pnl_curve"]) == int(good.sum()) < len(df)   # curve is shorter
+
+    pnl = _align_to_rows(bt["pnl_curve"], good)
+    inv = _align_to_rows(bt["inv_curve"], good)
+    for i in range(len(snaps)):
+        assert snaps[i]["pnl"] == round(float(pnl[i]), 1)
+        assert snaps[i]["inv"] == round(float(inv[i]), 2)
+
+    # Corrupt row 5 carries row 4's mark forward — not a later snapshot's PnL …
+    assert snaps[5]["pnl"] == snaps[4]["pnl"]
+    # … and the last row keeps its real PnL instead of the pre-fix spurious 0.0.
+    assert snaps[-1]["pnl"] == round(float(bt["pnl_curve"][-1]), 1)
+    assert snaps[-1]["pnl"] != 0.0

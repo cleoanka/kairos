@@ -50,6 +50,24 @@ def _load_metrics(real: bool) -> dict:
     return m
 
 
+def _align_to_rows(curve: list[float], good: np.ndarray) -> list[float]:
+    """Re-index a per-*finite-row* backtest curve back to one value per df row.
+
+    ``run_backtest`` skips non-finite (one-sided / NaN) books, so ``curve`` holds
+    only ``good.sum()`` samples. Scatter them onto their originating rows and carry
+    the last-known mark forward across each skipped row (leading skips → 0.0), so
+    the returned list is len(good) long and stays index-aligned with the snapshots.
+    """
+    out = [0.0] * len(good)
+    it = iter(curve)
+    last = 0.0
+    for i, ok in enumerate(good):
+        if ok:
+            last = next(it)
+        out[i] = last
+    return out
+
+
 def build_dashboard_data(n: int = 500, seed: int = 4, real: bool = False) -> dict:
     from ..real import REAL_DIR, has_real_model, real_model_paths
 
@@ -77,7 +95,14 @@ def build_dashboard_data(n: int = 500, seed: int = 4, real: bool = False) -> dic
         predicted = None
 
     bt = run_backtest(df, AvellanedaStoikovMaker(), RiskGate())
-    pnl, inv = bt["pnl_curve"], bt["inv_curve"]
+    # run_backtest emits ONE pnl/inv sample per *finite* row (it `continue`s over
+    # non-finite / one-sided books before marking), so its curves are shorter than
+    # len(df) on real markets. Re-expand to one value per df row — carrying the
+    # last-known mark forward across each skipped row — so snapshot i always pairs
+    # with pnl[i]/inv[i] (the curves are index-aligned with the book snapshots).
+    good = np.isfinite(df[["mid", "bid_px_0", "ask_px_0"]].to_numpy()).all(axis=1)
+    pnl = _align_to_rows(bt["pnl_curve"], good)
+    inv = _align_to_rows(bt["inv_curve"], good)
 
     # Direction (BULL/BEAR/FLAT) is *orthogonal* to the regime: the embedding is
     # deliberately direction-invariant (up- and down-trend share the TREND regime),
