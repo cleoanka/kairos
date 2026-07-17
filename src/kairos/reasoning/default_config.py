@@ -54,6 +54,31 @@ def _coerce(value: str, reference):
     return value
 
 
+# Sampling temperature is stored raw and float-coerced downstream (its default is
+# None, so _coerce can't type-drive it). Validate it here so a non-numeric or
+# out-of-range value fails at startup instead of deferring to a provider 400.
+_TEMPERATURE_MIN = 0.0
+_TEMPERATURE_MAX = 2.0
+
+
+def _validate_temperature(value: str):
+    """Parse a temperature env string, raising ``ValueError`` if it is unusable.
+
+    Mirrors ``_coerce``'s fail-loud contract: a non-numeric string (``abc``) or
+    an out-of-range value must surface at config load, not at graph build time.
+    Returns the raw string unchanged (downstream consumers float-coerce it).
+    """
+    try:
+        parsed = float(value)
+    except ValueError:
+        raise ValueError(f"expected a number, got {value!r}") from None
+    if not _TEMPERATURE_MIN <= parsed <= _TEMPERATURE_MAX:
+        raise ValueError(
+            f"expected a value in [{_TEMPERATURE_MIN}, {_TEMPERATURE_MAX}], got {value!r}"
+        )
+    return value
+
+
 def _apply_env_overrides(config: dict) -> dict:
     """Apply TRADINGAGENTS_* env vars to the config dict in-place."""
     for env_var, key in _ENV_OVERRIDES.items():
@@ -61,6 +86,8 @@ def _apply_env_overrides(config: dict) -> dict:
         if raw is None or raw == "":
             continue
         try:
+            if key == "temperature":
+                _validate_temperature(raw)
             config[key] = _coerce(raw, config.get(key))
         except ValueError as exc:
             raise ValueError(f"Invalid value for {env_var}: {exc}") from exc

@@ -55,6 +55,35 @@ class TestTemperatureEnvOverlay:
         importlib.reload(dc)
         assert dc.DEFAULT_CONFIG["temperature"] is None
 
+    @pytest.mark.parametrize("bad", ["abc", "0,2"])
+    def test_non_numeric_env_fails_at_load(self, monkeypatch, bad):
+        # A typo must fail fast at config load, not defer to a provider 400.
+        import kairos.reasoning.default_config as dc
+        monkeypatch.setenv("TRADINGAGENTS_TEMPERATURE", bad)
+        with pytest.raises(ValueError, match=r"Invalid value for TRADINGAGENTS_TEMPERATURE"):
+            importlib.reload(dc)
+        monkeypatch.delenv("TRADINGAGENTS_TEMPERATURE", raising=False)
+        importlib.reload(dc)
+
+    @pytest.mark.parametrize("bad", ["-0.1", "2.1", "3.5"])
+    def test_out_of_range_env_fails_at_load(self, monkeypatch, bad):
+        import kairos.reasoning.default_config as dc
+        monkeypatch.setenv("TRADINGAGENTS_TEMPERATURE", bad)
+        with pytest.raises(ValueError, match=r"Invalid value for TRADINGAGENTS_TEMPERATURE"):
+            importlib.reload(dc)
+        monkeypatch.delenv("TRADINGAGENTS_TEMPERATURE", raising=False)
+        importlib.reload(dc)
+
+    @pytest.mark.parametrize("good", ["0.0", "1.5", "2.0"])
+    def test_in_range_env_loads(self, monkeypatch, good):
+        # Boundaries and mid-range values must still pass validation.
+        import kairos.reasoning.default_config as dc
+        monkeypatch.setenv("TRADINGAGENTS_TEMPERATURE", good)
+        importlib.reload(dc)
+        assert dc.DEFAULT_CONFIG["temperature"] == good
+        monkeypatch.delenv("TRADINGAGENTS_TEMPERATURE", raising=False)
+        importlib.reload(dc)
+
 
 @pytest.mark.unit
 class TestProviderKwargsTemperature:
