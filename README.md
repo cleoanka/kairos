@@ -24,6 +24,22 @@
 
 > *"Kairos"* (καιρός) — the **qualitative, opportune moment** to act, as opposed to *chronos*, mere quantitative time. A regime-aware, causally-grounded trader lives or dies by finding exactly that moment.
 
+
+### 🧠 Architecture Integration: Chrononavi & Atlas-Mind
+
+We recently completed a massive architectural integration between `chrononavi`, `atlas-mind`, and `kairos`:
+- **Continuous Percepts:** `kairos`'s continuous percepts are now directly integrated into `chrononavi`'s `DeepRanker`.
+- **PhaseNeuron Integration:** Working alongside `atlas-mind`'s PhaseNeuron, this adds dynamic novelty gating and homeostasis fixes to the ranking mechanism.
+
+```mermaid
+flowchart TD
+    P[kairos Continuous Percepts] -->|CausalPerceptionBus| D[chrononavi DeepRanker]
+    A[atlas-mind PhaseNeuron] --> D
+    D --> N[Dynamic Novelty Gating & Homeostasis]
+    N --> O[Adaptive Ranking Policy]
+```
+
+
 ## 💡 The idea
 
 A skilled human trader runs on **two minds at once** (Daniel Kahneman, *Thinking, Fast and Slow*):
