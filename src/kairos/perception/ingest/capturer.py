@@ -30,7 +30,7 @@ async def consume(messages: AsyncIterator[dict],
     async for msg in messages:
         ev = parse_message(msg)
         if isinstance(ev, DepthMsg):
-            book.apply_depth(ev.bids, ev.asks, ev.is_snapshot)
+            book.apply_depth(ev.bids, ev.asks, ev.is_snapshot, ev.update_id)
             if book.ready():
                 on_snapshot(book.snapshot())
                 n += 1

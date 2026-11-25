@@ -43,6 +43,13 @@ Three properties make this class of bug pernicious:
 The lesson Kairos takes from this: **look-ahead safety must be a property of the
 access path, not of the caller's discipline.**
 
+**Scope.** The by-construction guarantee in this document is about the perception
+bus. The vendor data layer inherited from TradingAgents is not point-in-time by
+construction; a reasoning run caps its date arguments at the run's trade date and
+refuses current-only sources in a historical run, but adjusted prices, restated
+statements and revised macro series remain. See "Scope of the guarantee" in the
+README.
+
 ---
 
 ## 2. The causal boundary
@@ -380,5 +387,5 @@ is the difference between a backtest you *hope* is honest and one that is honest
 
 ### Source of truth
 - [`src/kairos/bridge/causal_bus.py`](../src/kairos/bridge/causal_bus.py) — `to_epoch`, `CausalPerceptionBus`, `LookAheadError`, `build_causal_bus`.
-- [`tests/bridge/test_causal_bus.py`](../tests/bridge/test_causal_bus.py) — the ten proofs above.
+- [`tests/bridge/test_causal_bus.py`](../tests/bridge/test_causal_bus.py) — the proofs above, as executable tests.
 - [`scripts/soul_check.py`](../scripts/soul_check.py) — the constitution, Rule 5 (`_NONCAUSAL`, `_BRIDGE_CAUSAL_FILES`).

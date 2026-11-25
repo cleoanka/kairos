@@ -24,6 +24,7 @@ See: https://github.com/TauricResearch/TradingAgents/issues/557
 See: https://github.com/TauricResearch/TradingAgents/issues/796
 """
 
+import logging
 from datetime import datetime, timedelta
 
 from langchain_core.messages import AIMessage
@@ -39,8 +40,11 @@ from kairos.reasoning.agents.utils.structured import (
     bind_structured,
     invoke_structured_or_freetext,
 )
+from kairos.reasoning.dataflows.as_of import is_historical, not_point_in_time
 from kairos.reasoning.dataflows.reddit import fetch_reddit_posts
 from kairos.reasoning.dataflows.stocktwits import fetch_stocktwits_messages
+
+logger = logging.getLogger(__name__)
 
 
 def _seven_days_back(trade_date: str) -> str:
@@ -66,9 +70,23 @@ def create_sentiment_analyst(llm):
         # Pre-fetch all three sources. Each fetcher degrades gracefully and
         # returns a string (no exceptions surface from here), so the LLM
         # always sees something — either real data or a clear placeholder.
-        news_block = get_news.func(ticker, start_date, end_date)
-        stocktwits_block = fetch_stocktwits_messages(ticker, limit=30)
-        reddit_block = fetch_reddit_posts(ticker)
+        # StockTwits/Reddit guard themselves internally; get_news does not —
+        # non-yfinance vendors (e.g. alpha_vantage) can raise rate-limit /
+        # network errors — so we guard the call here to honor the contract.
+        try:
+            news_block = get_news.func(ticker, start_date, end_date)
+        except Exception as exc:
+            logger.warning("News fetch failed for %s: %s", ticker, exc)
+            news_block = f"<news unavailable: {type(exc).__name__}>"
+        # StockTwits and Reddit only serve the *current* stream (no date
+        # filter), so in a historical run they would inject posts from after
+        # the trade date. Refuse them there instead of leaking.
+        if is_historical():
+            stocktwits_block = not_point_in_time("StockTwits messages (live stream)")
+            reddit_block = not_point_in_time("Reddit posts (live listing)")
+        else:
+            stocktwits_block = fetch_stocktwits_messages(ticker, limit=30)
+            reddit_block = fetch_reddit_posts(ticker)
 
         system_message = _build_system_message(
             ticker=ticker,

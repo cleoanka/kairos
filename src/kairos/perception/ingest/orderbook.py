@@ -10,6 +10,13 @@ attributed to cancellation (the anti-spoofing signal — spoofers add huge size
 then pull it). This is a documented simplification: L2 alone cannot always
 separate a cancel from a trade-driven decrease; the dedicated trade stream is
 tracked independently for the trade-flow features.
+
+Sequencing: when the feed carries Bybit's per-topic update id ``u``, every delta
+must be exactly ``last_u + 1`` (a snapshot resets ``u``). A gap means a lost
+delta, so the book is marked ``stale``: it stops reporting ``ready()`` and drops
+further deltas until a fresh snapshot arrives. A crossed/locked book
+(best bid >= best ask) is never ``ready()`` either. Messages without ``u``
+(legacy / synthetic replays) skip the sequence check.
 """
 from __future__ import annotations
 
@@ -34,6 +41,9 @@ class LiveOrderBook:
         self._tn = 0
         self._seq = 0
         self._got_snapshot = False
+        self._last_u: int | None = None
+        self.stale = False       # update-id gap seen; waiting for a new snapshot
+        self.gaps = 0            # number of update-id gaps detected so far
 
     # --- queries -------------------------------------------------------------
     def best_bid(self):
@@ -43,7 +53,9 @@ class LiveOrderBook:
         return min(self.asks) if self.asks else None
 
     def ready(self) -> bool:
-        return self._got_snapshot and bool(self.bids) and bool(self.asks)
+        if not (self._got_snapshot and not self.stale and self.bids and self.asks):
+            return False
+        return self.best_bid() < self.best_ask()   # crossed/locked book is not sane
 
     def mid(self) -> float:
         bb, ba = self.best_bid(), self.best_ask()
@@ -52,11 +64,22 @@ class LiveOrderBook:
         return (bb + ba) / 2.0
 
     # --- mutations -----------------------------------------------------------
-    def apply_depth(self, bids, asks, is_snapshot: bool) -> None:
+    def apply_depth(self, bids, asks, is_snapshot: bool,
+                    update_id: int | None = None) -> None:
         if is_snapshot:
             self.bids.clear()
             self.asks.clear()
             self._got_snapshot = True
+            self.stale = False
+            self._last_u = update_id
+        elif self.stale:
+            return                 # out of sync: ignore deltas until a new snapshot
+        elif update_id is not None:
+            if self._last_u is not None and update_id != self._last_u + 1:
+                self.stale = True  # lost delta(s): the book can no longer be trusted
+                self.gaps += 1
+                return
+            self._last_u = update_id
         self._apply_side(self.bids, self._cxl_bid, bids)
         self._apply_side(self.asks, self._cxl_ask, asks)
 

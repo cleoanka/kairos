@@ -8,6 +8,7 @@ trading path (Constitution Rule 3).
 """
 from __future__ import annotations
 
+import contextlib
 import functools
 import http.server
 import json
@@ -49,6 +50,24 @@ def _load_metrics(real: bool) -> dict:
     return m
 
 
+def _align_to_rows(curve: list[float], good: np.ndarray) -> list[float]:
+    """Re-index a per-*finite-row* backtest curve back to one value per df row.
+
+    ``run_backtest`` skips non-finite (one-sided / NaN) books, so ``curve`` holds
+    only ``good.sum()`` samples. Scatter them onto their originating rows and carry
+    the last-known mark forward across each skipped row (leading skips → 0.0), so
+    the returned list is len(good) long and stays index-aligned with the snapshots.
+    """
+    out = [0.0] * len(good)
+    it = iter(curve)
+    last = 0.0
+    for i, ok in enumerate(good):
+        if ok:
+            last = next(it)
+        out[i] = last
+    return out
+
+
 def build_dashboard_data(n: int = 500, seed: int = 4, real: bool = False) -> dict:
     from ..real import REAL_DIR, has_real_model, real_model_paths
 
@@ -75,8 +94,27 @@ def build_dashboard_data(n: int = 500, seed: int = 4, real: bool = False) -> dic
     except Exception:
         predicted = None
 
-    bt = run_backtest(df, AvellanedaStoikovMaker(), RiskGate())
-    pnl, inv = bt["pnl_curve"], bt["inv_curve"]
+    # Execution acts on the PERCEIVED regime (what the dashboard shows as ``rp``),
+    # never the df's ``regime`` label: on synthetic data that label is an oracle,
+    # on real data it is LIVE_REGIME_UNKNOWN (-1), which no strategy arm treats as
+    # TOXIC (an unvetoed maker). Real data without a predictor has no perception
+    # at all, so it stands aside (TOXIC) rather than quote blind. Synthetic data
+    # without a trained model falls back to the label, flagged by ``predicted``.
+    if predicted is not None:
+        exec_regime = predicted
+    elif use_real:
+        exec_regime = np.full(len(df), int(Regime.TOXIC), dtype=np.int64)
+    else:
+        exec_regime = regime_gt
+    bt = run_backtest(df.assign(regime=exec_regime), AvellanedaStoikovMaker(), RiskGate())
+    # run_backtest emits ONE pnl/inv sample per *finite* row (it `continue`s over
+    # non-finite / one-sided books before marking), so its curves are shorter than
+    # len(df) on real markets. Re-expand to one value per df row — carrying the
+    # last-known mark forward across each skipped row — so snapshot i always pairs
+    # with pnl[i]/inv[i] (the curves are index-aligned with the book snapshots).
+    good = np.isfinite(df[["mid", "bid_px_0", "ask_px_0"]].to_numpy()).all(axis=1)
+    pnl = _align_to_rows(bt["pnl_curve"], good)
+    inv = _align_to_rows(bt["inv_curve"], good)
 
     # Direction (BULL/BEAR/FLAT) is *orthogonal* to the regime: the embedding is
     # deliberately direction-invariant (up- and down-trend share the TREND regime),
@@ -90,21 +128,30 @@ def build_dashboard_data(n: int = 500, seed: int = 4, real: bool = False) -> dic
         d = _drifts[i]
         return 1 if d > _thr else (-1 if d < -_thr else 0)
 
+    # Pull every column the loop reads to contiguous numpy once, so each snapshot
+    # is a cheap row slice instead of a fresh `df.iloc[i]` Series + label lookups.
+    def _cols(prefix: str) -> np.ndarray:
+        return df[[f"{prefix}_{k}" for k in range(N_LEVELS)]].to_numpy()
+    mid = df["mid"].to_numpy()
+    bpx, bsz = _cols("bid_px"), _cols("bid_sz")
+    apx, asz = _cols("ask_px"), _cols("ask_sz")
+    cxl = (df[[f"bid_cxl_{k}" for k in range(N_LEVELS)]].to_numpy()
+           + df[[f"ask_cxl_{k}" for k in range(N_LEVELS)]].to_numpy()).sum(axis=1)
+    tf = df["trade_buy"].to_numpy() - df["trade_sell"].to_numpy()
+
     snaps = []
     for i in range(len(df)):
-        row = df.iloc[i]
         rp = int(predicted[i]) if predicted is not None else int(regime_gt[i])
         rt = rp if use_real else int(regime_gt[i])   # no ground truth on real markets
         snaps.append({
             "dir": _dir(i),
-            "mid": round(float(row["mid"]), 2),
-            "bpx": [round(float(row[f"bid_px_{k}"]), 1) for k in range(N_LEVELS)],
-            "bsz": [round(float(row[f"bid_sz_{k}"]), 1) for k in range(N_LEVELS)],
-            "apx": [round(float(row[f"ask_px_{k}"]), 1) for k in range(N_LEVELS)],
-            "asz": [round(float(row[f"ask_sz_{k}"]), 1) for k in range(N_LEVELS)],
-            "cxl": round(sum(float(row[f"bid_cxl_{k}"]) + float(row[f"ask_cxl_{k}"])
-                             for k in range(N_LEVELS)), 1),
-            "tf": round(float(row["trade_buy"] - row["trade_sell"]), 1),
+            "mid": round(float(mid[i]), 2),
+            "bpx": [round(float(v), 1) for v in bpx[i]],
+            "bsz": [round(float(v), 1) for v in bsz[i]],
+            "apx": [round(float(v), 1) for v in apx[i]],
+            "asz": [round(float(v), 1) for v in asz[i]],
+            "cxl": round(float(cxl[i]), 1),
+            "tf": round(float(tf[i]), 1),
             "rt": rt, "rp": rp,
             "pnl": round(float(pnl[i]), 1) if i < len(pnl) else 0.0,
             "inv": round(float(inv[i]), 2) if i < len(inv) else 0.0,
@@ -153,6 +200,12 @@ def write_bundle(out_dir: Path, n: int = 500, seed: int = 4, real: bool = False)
 
 def serve(port: int = 8000, n: int = 500, seed: int = 4, open_browser: bool = True,
           real: bool = False) -> int:
+    if not 1 <= port <= 65535:
+        # Validate up front — an out-of-range port raises OverflowError (not a
+        # subclass of OSError) inside bind, slipping past the handler below, and
+        # would otherwise waste the full build before crashing.
+        print(f"could not start server on port {port}: port must be 1-65535.")
+        return 1
     out = Path("artifacts/web")
     print(f"building dashboard data ({'real Bybit' if real else 'synthetic'}, {n} snapshots)…")
     write_bundle(out, n=n, seed=seed, real=real)
@@ -168,10 +221,8 @@ def serve(port: int = 8000, n: int = 500, seed: int = 4, open_browser: bool = Tr
         url = f"http://127.0.0.1:{port}/"
         print(f"\n  LOB-Core dashboard > {url}\n  (Ctrl+C to stop)\n")
         if open_browser:
-            try:
+            with contextlib.suppress(Exception):
                 webbrowser.open(url)
-            except Exception:
-                pass
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:

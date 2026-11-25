@@ -27,7 +27,12 @@ from kairos.reasoning.agents.utils.agent_utils import (
     get_verified_market_snapshot,
     resolve_instrument_identity,
 )
-from kairos.reasoning.agents.utils.memory import TradingMemoryLog
+from kairos.reasoning.agents.utils.memory import (
+    OUTCOME_BUFFER_DAYS,
+    OUTCOME_HOLDING_DAYS,
+    TradingMemoryLog,
+)
+from kairos.reasoning.dataflows.as_of import clear_run_as_of, set_run_as_of
 from kairos.reasoning.dataflows.config import set_config
 from kairos.reasoning.dataflows.utils import safe_ticker_component
 from kairos.reasoning.default_config import DEFAULT_CONFIG
@@ -229,7 +234,7 @@ class TradingAgentsGraph:
         return benchmark_map.get("", "SPY")
 
     def _fetch_returns(
-        self, ticker: str, trade_date: str, holding_days: int = 5,
+        self, ticker: str, trade_date: str, holding_days: int = OUTCOME_HOLDING_DAYS,
         benchmark: str = "SPY",
     ) -> tuple[float | None, float | None, int | None]:
         """Fetch raw and alpha return for ticker over holding_days from trade_date.
@@ -243,7 +248,9 @@ class TradingAgentsGraph:
 
         try:
             start = datetime.strptime(trade_date, "%Y-%m-%d")
-            end = start + timedelta(days=holding_days + 7)  # buffer for weekends/holidays
+            # Buffer for weekends/holidays. get_past_context relies on this window
+            # to hide an outcome from runs dated before it was realized.
+            end = start + timedelta(days=holding_days + OUTCOME_BUFFER_DAYS)
             end_str = end.strftime("%Y-%m-%d")
 
             # Normalize so the realized-return lookup hits the same instrument
@@ -347,42 +354,56 @@ class TradingAgentsGraph:
         if perception_bus is not None:
             from kairos.bridge.microstructure_tools import set_perception_bus
 
-            set_perception_bus(perception_bus, symbol=company_name)
+            # Register trade_date as the run's cutoff so the tools cap every
+            # query at it, whatever date the LLM puts in its tool call.
+            set_perception_bus(perception_bus, symbol=company_name, cutoff=trade_date)
 
         # Resolve any pending memory-log entries for this ticker before the pipeline runs.
         self._resolve_pending_entries(company_name)
 
-        # Recompile with a checkpointer if the user opted in.
-        if self.config.get("checkpoint_enabled"):
-            self._checkpointer_ctx = get_checkpointer(
-                self.config["data_cache_dir"], company_name
-            )
-            saver = self._checkpointer_ctx.__enter__()
-            self.graph = self.workflow.compile(checkpointer=saver)
+        # Cap every vendor date argument at trade_date and refuse current-only
+        # vendor data in a historical run (cleared in the finally below).
+        set_run_as_of(trade_date)
 
-            step = checkpoint_step(
-                self.config["data_cache_dir"], company_name, str(trade_date)
-            )
-            if step is not None:
-                logger.info(
-                    "Resuming from step %d for %s on %s", step, company_name, trade_date
-                )
-            else:
-                logger.info("Starting fresh for %s on %s", company_name, trade_date)
-
+        # Recompile with a checkpointer if the user opted in. The saver's
+        # __enter__ (which opens the sqlite3 connection) and the compile/
+        # checkpoint_step calls that can raise afterwards run INSIDE the try
+        # so the finally always drives __exit__ and closes the connection.
+        self._checkpointer_ctx = None
         try:
+            if self.config.get("checkpoint_enabled"):
+                self._checkpointer_ctx = get_checkpointer(
+                    self.config["data_cache_dir"], company_name
+                )
+                saver = self._checkpointer_ctx.__enter__()
+                self.graph = self.workflow.compile(checkpointer=saver)
+
+                step = checkpoint_step(
+                    self.config["data_cache_dir"], company_name, str(trade_date)
+                )
+                if step is not None:
+                    logger.info(
+                        "Resuming from step %d for %s on %s", step, company_name, trade_date
+                    )
+                else:
+                    logger.info("Starting fresh for %s on %s", company_name, trade_date)
+
             return self._run_graph(company_name, trade_date, asset_type=asset_type)
         finally:
+            clear_run_as_of()
             if self._checkpointer_ctx is not None:
                 self._checkpointer_ctx.__exit__(None, None, None)
                 self._checkpointer_ctx = None
                 self.graph = self.workflow.compile()
             # Clear the run's causal bus so a later run for the same symbol never
-            # silently reuses a stale (process-global) perception history.
+            # silently reuses a stale (process-global) perception history. Pass the
+            # exact bus this run registered so the registry's identity guard is
+            # actually armed: a late finally then only pops OUR bus and can never
+            # evict a concurrent same-symbol run's live bus (and blind its analyst).
             if perception_bus is not None:
                 from kairos.bridge.microstructure_tools import clear_perception_bus
 
-                clear_perception_bus(symbol=company_name)
+                clear_perception_bus(symbol=company_name, bus=perception_bus)
 
     def save_reports(self, final_state, ticker, save_path=None) -> Path:
         """Write the markdown report tree for a completed run, like the CLI does.
@@ -403,7 +424,9 @@ class TradingAgentsGraph:
         """Execute the graph and write the resulting state to disk and memory log."""
         # Initialize state — inject memory log context for PM and the
         # deterministically resolved instrument identity for all agents.
-        past_context = self.memory_log.get_past_context(company_name)
+        # Only outcomes already realized on trade_date: a historical run must not
+        # see returns/reflections computed from prices after its own date.
+        past_context = self.memory_log.get_past_context(company_name, as_of=trade_date)
         instrument_context = self.resolve_instrument_context(company_name, asset_type)
         init_agent_state = self.propagator.create_initial_state(
             company_name,

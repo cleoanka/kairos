@@ -18,6 +18,7 @@ from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
+from kairos.reasoning.dataflows.as_of import set_run_as_of
 from kairos.reasoning.default_config import DEFAULT_CONFIG
 from kairos.reasoning.graph.analyst_execution import (
     AnalystWallTimeTracker,
@@ -1113,6 +1114,10 @@ def run_analysis(checkpoint: bool | None = None):
         # Pass callbacks to graph config for tool execution tracking
         # (LLM tracking is handled separately via LLM constructor)
         args = graph.propagator.get_graph_args(callbacks=[stats_handler])
+
+        # The CLI streams the graph without propagate(), so register the run's
+        # trade date for the vendor-data cap here too.
+        set_run_as_of(selections["analysis_date"])
 
         # Stream the analysis
         trace = []

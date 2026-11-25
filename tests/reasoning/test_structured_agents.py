@@ -7,7 +7,7 @@ behavior we added for the Trader, Research Manager, and Sentiment Analyst
 so they share the same deterministic output shape.
 """
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
@@ -406,3 +406,17 @@ class TestSentimentAnalystAgent:
         llm.with_structured_output.return_value = structured
         llm.invoke.return_value = MagicMock(content=plain)
         assert create_sentiment_analyst(llm)(_make_sentiment_state())["sentiment_report"] == plain
+
+    def test_raising_news_source_degrades_not_aborts(self):
+        # A non-yfinance news vendor can raise (rate-limit / network) despite
+        # the node's "no exceptions surface" contract. The node must degrade
+        # to the placeholder and still produce a report — not abort the run.
+        captured = {}
+        analyst = create_sentiment_analyst(_structured_sentiment_llm(captured))
+        with patch(
+            "kairos.reasoning.agents.analysts.sentiment_analyst.get_news.func",
+            side_effect=RuntimeError("rate limited"),
+        ):
+            result = analyst(_make_sentiment_state())
+        assert result["sentiment_report"]
+        assert any("<news unavailable: RuntimeError>" in str(m) for m in captured["prompt"])

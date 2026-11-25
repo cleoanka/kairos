@@ -59,4 +59,4 @@ jobs:
           OPENAI_API_KEY: placeholder
           ANTHROPIC_API_KEY: placeholder
           GOOGLE_API_KEY: placeholder
-        run: pytest tests/reasoning -q
+        run: pytest tests/reasoning tests/loop/test_cli_reason_soul.py -q

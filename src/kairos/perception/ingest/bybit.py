@@ -6,7 +6,8 @@ ingest path is unit-testable with no network.
 
 Reference message shapes (Bybit v5 public):
   orderbook : {"topic":"orderbook.50.BTCUSDT","type":"snapshot"|"delta",
-               "data":{"s":"BTCUSDT","b":[["price","size"],...],"a":[...]}}
+               "data":{"s":"BTCUSDT","b":[["price","size"],...],"a":[...],
+                       "u":update_id,"seq":cross_sequence}}
   trade     : {"topic":"publicTrade.BTCUSDT",
                "data":[{"T":ts,"s":"BTCUSDT","S":"Buy"|"Sell","v":"qty","p":"price"}]}
 """
@@ -25,6 +26,8 @@ class DepthMsg:
     is_snapshot: bool
     bids: list  # [(price, size), ...]
     asks: list
+    update_id: int | None = None  # Bybit "u": consecutive per topic; reset on snapshot
+    seq: int | None = None        # Bybit "seq": cross sequence (carried, not checked)
 
 
 @dataclass(slots=True)
@@ -44,6 +47,17 @@ def _num(x):
     except (TypeError, ValueError):
         return None
     return v if math.isfinite(v) else None
+
+
+def _int(x):
+    """Parse a non-negative integer id (int or digit string), or None."""
+    if isinstance(x, bool):
+        return None
+    if isinstance(x, int):
+        return x if x >= 0 else None
+    if isinstance(x, str) and x.isdigit():
+        return int(x)
+    return None
 
 
 def _levels(rows):
@@ -69,8 +83,11 @@ def parse_message(msg: dict):
     topic = msg.get("topic", "")
     if topic.startswith("orderbook"):
         data = msg.get("data") or {}
+        if not isinstance(data, dict):
+            data = {}
         return DepthMsg(is_snapshot=(msg.get("type") == "snapshot"),
-                        bids=_levels(data.get("b", [])), asks=_levels(data.get("a", [])))
+                        bids=_levels(data.get("b", [])), asks=_levels(data.get("a", [])),
+                        update_id=_int(data.get("u")), seq=_int(data.get("seq")))
     if topic.startswith("publicTrade"):
         trades = []
         for t in (msg.get("data") or []):

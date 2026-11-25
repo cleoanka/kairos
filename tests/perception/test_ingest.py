@@ -103,3 +103,133 @@ def test_live_monitor_runs():
     without a trained regime model)."""
     from kairos.perception.tui.dashboard import run_live
     assert run_live(frames=3, n=20, delay=0.0) == 0
+
+
+# --- update-id sequencing / crossed-book guard --------------------------------
+def _ob(kind, u, bids=(), asks=()):
+    return {"topic": "orderbook.50.BTCUSDT", "type": kind,
+            "data": {"s": "BTCUSDT", "b": [[str(p), str(s)] for p, s in bids],
+                     "a": [[str(p), str(s)] for p, s in asks], "u": u, "seq": 1000 + u}}
+
+
+_SNAP_B = [(100.0 - i * 0.1, 2.0) for i in range(10)]
+_SNAP_A = [(100.1 + i * 0.1, 2.0) for i in range(10)]
+
+
+def _feed(book, msg):
+    ev = parse_message(msg)
+    book.apply_depth(ev.bids, ev.asks, ev.is_snapshot, update_id=ev.update_id)
+
+
+def test_parse_depth_carries_update_id_and_seq():
+    d = parse_message(_ob("delta", 7, bids=[(100.0, 1.0)]))
+    assert d.update_id == 7 and d.seq == 1007
+    legacy = parse_message({"topic": "orderbook.50.BTCUSDT", "type": "delta",
+                            "data": {"s": "BTCUSDT", "b": [], "a": []}})
+    assert legacy.update_id is None and legacy.seq is None
+    for bad in ("x", None, 1.5, True, float("nan")):
+        m = _ob("delta", 1)
+        m["data"]["u"] = bad
+        assert parse_message(m).update_id is None
+    # a non-object "data" payload must be skipped, not crash the feed
+    assert parse_message({"topic": "orderbook.50.BTCUSDT", "type": "delta",
+                          "data": [1, 2]}).bids == []
+
+
+def test_consecutive_update_ids_keep_book_ready():
+    b = LiveOrderBook(tick_size=0.1)
+    _feed(b, _ob("snapshot", 1, _SNAP_B, _SNAP_A))
+    _feed(b, _ob("delta", 2, bids=[(100.0, 9.0)]))
+    _feed(b, _ob("delta", 3, asks=[(100.1, 7.0)]))
+    assert b.ready() and not b.stale
+    assert b.bids[100.0] == 9.0 and b.asks[100.1] == 7.0
+
+
+def test_update_id_gap_marks_stale_and_drops_deltas_until_snapshot():
+    b = LiveOrderBook(tick_size=0.1)
+    _feed(b, _ob("snapshot", 1, _SNAP_B, _SNAP_A))
+    _feed(b, _ob("delta", 2, bids=[(100.0, 9.0)]))
+    _feed(b, _ob("delta", 4, bids=[(100.0, 1.0)]))       # u=3 was lost
+    assert b.stale and not b.ready()
+    assert b.bids[100.0] == 9.0                            # gapped delta not applied
+    _feed(b, _ob("delta", 5, bids=[(100.0, 3.0)]))        # nor any later delta
+    assert b.bids[100.0] == 9.0 and not b.ready()
+    # a fresh snapshot (Bybit resets u on snapshot) restores the book
+    _feed(b, _ob("snapshot", 1, _SNAP_B, _SNAP_A))
+    assert b.ready() and not b.stale and b.bids[100.0] == 2.0
+    _feed(b, _ob("delta", 2, bids=[(100.0, 4.0)]))
+    assert b.ready() and b.bids[100.0] == 4.0
+
+
+def test_crossed_book_is_not_ready():
+    b = LiveOrderBook(tick_size=0.1)
+    _feed(b, _ob("snapshot", 1, _SNAP_B, _SNAP_A))
+    assert b.ready()
+    _feed(b, _ob("delta", 2, bids=[(100.2, 1.0)]))        # bid above best ask
+    assert b.best_bid() >= b.best_ask() and not b.ready()
+    _feed(b, _ob("delta", 3, bids=[(100.2, 0.0)]))        # uncrossed again
+    assert b.ready()
+
+
+def test_locked_book_is_not_ready():
+    b = LiveOrderBook(tick_size=0.1)
+    b.apply_depth([(100.0, 1.0)], [(100.0, 1.0)], is_snapshot=True)
+    assert not b.ready()
+
+
+def test_legacy_messages_without_update_id_keep_old_behaviour():
+    b = LiveOrderBook(tick_size=0.1)
+    b.apply_depth(_SNAP_B, _SNAP_A, is_snapshot=True)
+    b.apply_depth([(100.0, 9.0)], [], is_snapshot=False)
+    assert b.ready() and not b.stale and b.bids[100.0] == 9.0
+
+
+def test_consume_emits_nothing_from_a_gapped_book():
+    msgs = [_ob("snapshot", 1, _SNAP_B, _SNAP_A), _ob("delta", 2, bids=[(100.0, 3.0)]),
+            _ob("delta", 9, bids=[(100.0, 4.0)]), _ob("delta", 10, bids=[(100.0, 5.0)]),
+            _ob("snapshot", 1, _SNAP_B, _SNAP_A)]
+    snaps: list = []
+    n = asyncio.run(consume(replay_messages(msgs), snaps.append, tick_size=0.1))
+    assert n == len(snaps) == 3                           # snap, u=2, re-snapshot
+
+
+def test_live_stream_flags_gap_and_clears_it_on_snapshot(monkeypatch):
+    """The web live loop must not silently stall on a gapped book: the gap is
+    surfaced in ``error`` (status endpoint) and cleared by the next snapshot.
+    The socket is faked — no network."""
+    import json
+    import sys
+    import types
+
+    from kairos.perception.stream import _Stream
+
+    msgs = [_ob("snapshot", 1, _SNAP_B, _SNAP_A), _ob("delta", 2, bids=[(100.0, 3.0)]),
+            _ob("delta", 5, bids=[(100.0, 4.0)]), _ob("snapshot", 1, _SNAP_B, _SNAP_A)]
+    s = _Stream(predictor=None, metrics={}, model_src="test")
+    processed, errors = [], []
+    s._process = lambda snap, sym: processed.append(snap)
+
+    class _WS:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def send(self, _):
+            pass
+
+        async def recv(self):
+            if len(errors) < len(msgs) + 1:
+                errors.append(s.error)            # state after the previous message
+            if len(errors) <= len(msgs):
+                return json.dumps(msgs[len(errors) - 1])
+            s.running = False
+            raise TimeoutError
+
+    monkeypatch.setitem(sys.modules, "websockets",
+                        types.SimpleNamespace(connect=lambda *a, **k: _WS()))
+    asyncio.run(s.capture_forever())
+    assert len(processed) == 3                     # snapshot, u=2, re-snapshot
+    assert errors[3] is not None and "gap" in errors[3]   # after the u=5 gap
+    assert errors[4] is None                       # cleared by the fresh snapshot

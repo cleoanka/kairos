@@ -4,7 +4,9 @@ from typing import Annotated
 import pandas as pd
 import yfinance as yf
 from dateutil.relativedelta import relativedelta
+from yfinance.exceptions import YFRateLimitError
 
+from .errors import VendorRateLimitError
 from .stockstats_utils import (
     StockstatsUtils,
     _assert_ohlcv_not_stale,
@@ -187,6 +189,12 @@ def get_stock_stats_indicators_window(
 
     except NoMarketDataError:
         raise  # Unknown/delisted symbol — let the router emit the sentinel
+    except YFRateLimitError as e:
+        # A throttle is not missing data: map it to the router's rate-limit type
+        # so it skips to the next vendor (interface.py) instead of entering the
+        # per-day fallback loop, which would re-fire ~look_back_days more
+        # throttled downloads (a retry storm) and mislabel the failure as absent.
+        raise VendorRateLimitError(f"Yahoo Finance rate limited: {e}") from e
     except Exception as e:
         print(f"Error getting bulk stockstats data: {e}")
         # Fallback to original implementation if bulk method fails
@@ -262,6 +270,11 @@ def get_stockstats_indicator(
         )
     except NoMarketDataError:
         raise  # Unknown/delisted symbol — let the router emit the sentinel
+    except YFRateLimitError as e:
+        # Surface a throttle as a rate-limit rather than swallowing it into a
+        # blank "" value: a caller looping over a date window must stop and let
+        # the router skip vendors, not keep hammering the throttled endpoint.
+        raise VendorRateLimitError(f"Yahoo Finance rate limited: {e}") from e
     except Exception as e:
         print(
             f"Error getting stockstats indicator data for indicator {indicator} on {curr_date}: {e}"

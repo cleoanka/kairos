@@ -173,10 +173,11 @@ def _run_soul_check() -> int:
 
 def _run_backtest(data: str = "data/synthetic.parquet", base_size: float = 1.0,
                   max_inventory: float = 20.0, max_drawdown: float = 1e9,
-                  strategy: str = "baseline") -> int:
+                  strategy: str = "baseline", regime: str = "perceived") -> int:
     import json
     from pathlib import Path
 
+    import numpy as np
     import pandas as pd
 
     from .execution.risk import RiskGate
@@ -197,6 +198,25 @@ def _run_backtest(data: str = "data/synthetic.parquet", base_size: float = 1.0,
     print("=" * 64)
     print(f" LOB-Core — paper backtest  strategy={strategy}  (NO real orders)")
     print("=" * 64)
+    if regime == "ground-truth":
+        # Honest labelling: this mode acts on the dataset's own ``regime`` column,
+        # an oracle the live system never has.
+        print(" regime source: dataset 'regime' column (ground-truth labels on synthetic\n"
+              " data; -1/unknown on recorded data, so no TOXIC veto fires there)")
+    else:
+        # Execute on the PERCEIVED regime, as the dashboard / ExecutionLink do:
+        # the trained predictor if it loads, else the causal heuristic.
+        df, src = df.copy(), "trained RegimePredictor"
+        try:
+            from .regime.predict import RegimePredictor
+            from .schema import featurize
+            perceived = RegimePredictor.load().predict_features(featurize(df)[0])
+        except Exception as e:
+            from ..bridge.execution_link import perceive_regimes
+            print(f" (regime predictor unavailable: {e!r})")
+            perceived, src = perceive_regimes(df), "causal heuristic perceive_regimes"
+        df["regime"] = np.asarray(perceived, dtype=np.int64)
+        print(f" regime source: perceived ({src}); --regime ground-truth uses the label")
     rep = run_backtest(df, strat,
                        RiskGate(max_inventory=max_inventory, max_drawdown=max_drawdown))
     curves = {"pnl": rep.pop("pnl_curve"), "inv": rep.pop("inv_curve")}
@@ -263,6 +283,9 @@ def main(argv: list[str] | None = None) -> int:
     bt.add_argument("--base-size", type=float, default=1.0)
     bt.add_argument("--max-inventory", type=float, default=20.0)
     bt.add_argument("--max-drawdown", type=float, default=1e9)
+    bt.add_argument("--regime", choices=["perceived", "ground-truth"], default="perceived",
+                    help="regime execution acts on: perceived (predictor, else causal "
+                         "heuristic) or the dataset's ground-truth label column")
     sub.add_parser("optimize-maker", help="grid-search Avellaneda-Stoikov maker params")
     sub.add_parser("bench", help="benchmark the inference hot path (single vs batched)")
     sub.add_parser("web", help="serve the browser dashboard (live regime monitor)")
@@ -300,7 +323,7 @@ def main(argv: list[str] | None = None) -> int:
         return dashboard.run(frames=args.frames, delay=args.delay)
     if args.cmd == "backtest":
         return _run_backtest(args.data, args.base_size, args.max_inventory,
-                             args.max_drawdown, args.strategy)
+                             args.max_drawdown, args.strategy, args.regime)
     if args.cmd == "optimize-maker":
         from .execution import optimize
         return optimize.main(extra)

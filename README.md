@@ -24,6 +24,22 @@
 
 > *"Kairos"* (καιρός) — the **qualitative, opportune moment** to act, as opposed to *chronos*, mere quantitative time. A regime-aware, causally-grounded trader lives or dies by finding exactly that moment.
 
+
+### 🧠 Architecture Integration: Chrononavi & Atlas-Mind
+
+We recently completed a massive architectural integration between `chrononavi`, `atlas-mind`, and `kairos`:
+- **Continuous Percepts:** `kairos`'s continuous percepts are now directly integrated into `chrononavi`'s `DeepRanker`.
+- **PhaseNeuron Integration:** Working alongside `atlas-mind`'s PhaseNeuron, this adds dynamic novelty gating and homeostasis fixes to the ranking mechanism.
+
+```mermaid
+flowchart TD
+    P[kairos Continuous Percepts] -->|CausalPerceptionBus| D[chrononavi DeepRanker]
+    A[atlas-mind PhaseNeuron] --> D
+    D --> N[Dynamic Novelty Gating & Homeostasis]
+    N --> O[Adaptive Ranking Policy]
+```
+
+
 ## 💡 The idea
 
 A skilled human trader runs on **two minds at once** (Daniel Kahneman, *Thinking, Fast and Slow*):
@@ -42,12 +58,12 @@ Kairos keeps **both**, and wires them together the way a mind does:
 
 <p align="center">
   <img src="docs/images/regime_separation.png" width="82%" alt="System-1 separates regimes with no labels">
-  <br><em>System 1 is a self-supervised order-book model that learns to tell RANGE, TREND and TOXIC (spoofed) markets apart <b>with no labels</b> — out-of-sample ARI ≈ 0.99.</em>
+  <br><em>System 1 is a self-supervised order-book model that learns to tell RANGE, TREND and TOXIC (spoofed) markets apart <b>with no labels</b> — out-of-sample ARI ≈ 0.90 on unseen market seeds (≈0.999 linear separability; 0.99 is the in-sample/transductive figure).</em>
 </p>
 
 The hard part is the **join**. If you let the slow, deliberate System 2 read market data freely, it *cheats*: an agent reasoning "as of 2024-05-10" calls a data vendor that quietly hands back revised fundamentals, forward-adjusted prices, or "latest" news — and your backtest inflates. This look-ahead bias is the quiet killer of agentic backtests.
 
-**Kairos closes that hole by construction** with a *Causal Perception Bus*, and adds a reflex the pure-reasoning systems lack: when System 1 sees the book is toxic, it **vetoes** System 2 — the way you yank your hand off a hot stove *before* you've finished deciding to.
+**Kairos closes that hole by construction for its own perception path** with a *Causal Perception Bus* (and caps the vendor data System 2 may request at the run's trade date; see [what is and is not point-in-time](#scope-of-the-guarantee)), and adds a reflex the pure-reasoning systems lack: when System 1 sees the book is toxic, it **vetoes** System 2 — the way you yank your hand off a hot stove *before* you've finished deciding to.
 
 ```mermaid
 flowchart TD
@@ -72,7 +88,7 @@ No API keys, no GPU, no market-data account — the whole loop runs on synthetic
 ```bash
 git clone https://github.com/cleoanka/kairos && cd kairos
 make install          # core only (numpy/pandas/sklearn) — portable, no keys
-make gate             # soul_check + 100 core tests + loop smoke  → all green
+make gate             # soul_check + 220 core tests + loop smoke  → all green
 
 kairos loop --scenario range     # perceive → reason → act → reflect
 ```
@@ -84,9 +100,9 @@ Kairos cognitive loop — BTCUSDT (scenario=range, mode=deterministic)
   System-1 percept : RANGE / NEUTRAL (conf 93%, tox 0.00)
   System-2 stance  : HOLD @ conviction 0.00 (source=deterministic-policy)
   Execution        : PnL +893.1, 895 fills, inv -9.00, halted=False
-  System-1 veto    : 0% of the window perceived TOXIC
-  Edge vs stand-aside: +0.0
-  Baselines        : stand_aside=+893, naive_long=+86, pure_market_making=+893
+  System-1 veto    : 0% of the window perceived TOXIC (dominated=False)
+  Edge vs stand-aside: +893.1
+  Baselines        : stand_aside=+0, naive_long=+86, pure_market_making=+893
 ```
 
 ## 📦 Installation
@@ -128,7 +144,8 @@ kairos loop  --scenario range --learned              # use the trained System-1 
 kairos loop  --scenario calm  --json                 # machine-readable output
 
 kairos perceive --mode synthetic                     # System-1 offline PoC: gen → train → cluster (MLX)
-kairos perceive backtest --strategy avellaneda       # paper maker backtest
+kairos perceive backtest --strategy avellaneda       # paper maker backtest on the perceived regime
+kairos perceive backtest --regime ground-truth       # … or on the dataset's oracle label column
 kairos web --live                                    # live regime dashboard (public Bybit WS)
 
 kairos reason NVDA 2024-05-10                         # System-2 decision for a ticker/date (needs [reasoning] + key)
@@ -185,7 +202,7 @@ final_state, decision = ta.propagate(
 - **TREND** — one-sided aggressive flow is eating the book; don't fade it.
 - **TOXIC** — displayed liquidity is *phantom* (spoofing / mass cancels); stand aside.
 
-The regime label is **evaluation-only** — it never enters a training loss (Constitution Rule 4). That's what makes the ARI ≈ 0.99 separation above an honest result and not circular.
+The regime label is **evaluation-only** — it never enters a training loss (Constitution Rule 4). That's what makes the separation above an honest result and not circular: on a **freshly-seeded, unseen** market stream the frozen encoder still recovers the three regimes at **out-of-sample ARI ≈ 0.90** (0.87–0.92 across seeds; ≈0.999 linear separability). The **0.99** you'll see in `artifacts/report.json` is the *in-sample / transductive* number (same stream trained and scored) — reproduce the out-of-sample figure with `python -m kairos.perception.regime.evaluate --seed 13`.
 
 ### 2 · The Causal Perception Bus — closing the look-ahead hole *by construction*
 
@@ -199,6 +216,17 @@ Each percept is timestamped and dropped on an **append-only, monotonic** bus. Th
 2. **Append-independence** — recording tomorrow's percepts *never* changes the answer to a query about yesterday.
 
 A **clock-domain guard** goes one step further: querying a synthetic *step-index* bus with a wall-clock *date* would otherwise return the newest percept (maximal leak); Kairos raises `ClockDomainError` instead. Look-ahead isn't *unlikely* here — it's *impossible*, and if perception can only be read through this door (enforced by **Constitution Rule 5**), it stays that way even as the code grows. → **[docs/CAUSALITY.md](docs/CAUSALITY.md)**
+
+#### Scope of the guarantee
+
+The *by construction* guarantee covers the System-1 perception path. Around it, a reasoning run (`propagate`, `kairos reason`) enforces its trade date at the boundaries the run controls, whatever date an LLM puts in a tool call:
+
+- **Microstructure tools** cap every bus query at the run's `trade_date`.
+- **Vendor tools** (prices, indicators, statements, news, macro) have their date arguments capped at `trade_date`.
+- **Memory log**: the portfolio manager only sees past decisions whose outcome window had closed by `trade_date`.
+- **Current-only sources** (yfinance/Alpha Vantage fundamentals snapshot, insider transactions, Polymarket, StockTwits, Reddit) are **refused** in a historical run instead of returning today's data.
+
+Not point-in-time, inherited from the upstream TradingAgents data layer: prices and indicators use today's split/dividend adjustment; financial statements are filtered by fiscal period end, not filing date, and may carry later restatements; FRED series are the current (revised) vintage; news is only as point-in-time as the vendor's publish timestamps. The run cap is process-global, so two overlapping runs in one process share it. Treat vendor-analyst backtests accordingly.
 
 ### 3 · The neuro-symbolic execution link — and the veto
 
@@ -219,11 +247,13 @@ Kairos is a **risk-aware, regime-adaptive** system — not a money printer, and 
 
 | claim | result |
 |---|---|
-| No look-ahead leak (any cutoff, any appended future) | ✅ proven by construction + property tests |
+| No look-ahead leak in the perception bus (any cutoff, any appended future) | ✅ proven by construction + property tests |
 | Cognitive loop is bit-deterministic | ✅ |
 | System-1 veto: a forced-TOXIC market → **zero fills** | ✅ stands aside |
-| **Benign (RANGE) market: beats naive-always-long** | ✅ **5/5 seeds** (spread capture ≈ +850 vs ≈ +80) |
+| **Benign (RANGE) market: beats naive-always-long**¹ | ✅ **5/5 seeds** (spread capture ≈ +850 vs ≈ +80) |
 | Stance is regime-adaptive (BUY / HOLD / SELL all occur) | ✅ |
+
+¹ *naive-always-long* is a `BUY` stance at full conviction run through the same System-1 maker (bid-skewed, reduce-only in TREND, vetoed in TOXIC), not buy-and-hold.
 
 **What Kairos does _not_ claim.** On trending / toxic markets, naive directional exposure often *wins* — a market maker pays adverse selection there, which is a **property of the market, not a bug**. The value here is *causal safety* and *regime-adaptivity*, provable in benign markets and in the veto. `scripts/reproduce.py` asserts only what is robustly true across seeds — never profit in every regime.
 
@@ -257,7 +287,7 @@ src/kairos/
 src/cpp, src/bindings   C++ zero-copy ring
 scripts/         soul_check.py · reproduce.py · make_readme_figures.py · build_cpp.sh
 docs/            ARCHITECTURE · PHILOSOPHY · CAUSALITY · HOW_IT_WORKS  (+ images/)
-tests/           bridge · loop · perception · reasoning   (598 passing, 14 skipped)
+tests/           bridge · loop · perception · reasoning   (855 passing, 14 skipped)
 ```
 
 ## 📚 Documentation

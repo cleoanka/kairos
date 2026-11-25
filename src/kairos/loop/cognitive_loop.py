@@ -23,7 +23,7 @@ faithful causal shadow of live trading — never an inflated backtest.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from kairos.bridge import (
     Decision,
@@ -31,6 +31,7 @@ from kairos.bridge import (
     MicrostructureConfig,
     Percept,
     build_causal_bus,
+    execution_link,
 )
 
 
@@ -121,15 +122,22 @@ def _llm_decision(bus, symbol: str, decision_time: str, config: dict | None,
     return parse_decision(str(decision_text))
 
 
-def _baselines(forward_df, link: ExecutionLink, regime_backend, cfg) -> dict:
-    """Score honest reference strategies over the same forward window."""
-    out = {}
+def _baselines(forward_df, link: ExecutionLink, regime_backend, cfg, perceived=None) -> dict:
+    """Score honest reference strategies over the same forward window.
+
+    ``stand_aside`` is the genuinely flat null strategy — it posts no quotes,
+    takes no fills and risks nothing, so it is a real reference for the edge a
+    strategy adds rather than a self-comparison. (A HOLD/0.0 decision still runs
+    the two-sided market maker through System-1, which is exactly what
+    ``pure_market_making`` measures — hence the two must not be conflated.)"""
+    out = {"stand_aside": {"final_pnl": 0.0, "fills": 0,
+                           "final_inventory": 0.0, "halted": False}}
     for name, dec in {
-        "stand_aside": Decision("HOLD", 0.0, source="baseline"),
         "naive_long": Decision("BUY", 1.0, source="baseline"),
         "pure_market_making": Decision("HOLD", 0.0, source="baseline"),
     }.items():
-        rep = link.execute(dec, forward_df, regime_backend=regime_backend, cfg=cfg)
+        rep = link.execute(dec, forward_df, regime_backend=regime_backend, cfg=cfg,
+                           perceived=perceived)
         out[name] = {"final_pnl": rep["final_pnl"], "fills": rep["fills"],
                      "final_inventory": rep["final_inventory"], "halted": rep["halted"]}
     return out
@@ -164,13 +172,23 @@ def run_cognitive_loop(cfg: LoopConfig | None = None, *, df=None,
         # stamped, else the numeric step (the causal bus rejects a cross-clock query).
         decision_time = percept.as_of if percept.as_of else str(decision_ts)
         decision = _llm_decision(bus, cfg.symbol, decision_time, reasoning_config)
+        # Honour max_conviction here too — the LLM's parsed conviction is a raw
+        # verdict, not a risk-capped one (deterministic_policy already clamps).
+        if decision.conviction > cfg.max_conviction:
+            decision = replace(decision, conviction=cfg.max_conviction)
     else:
         decision = deterministic_policy(percept, max_conviction=cfg.max_conviction)
 
     # 3) ACT — execute over the forward window (System-1 retains the TOXIC veto).
+    # The perceived-regime array is shared across the decision run and both
+    # baselines (all read the same forward window), so it is computed once here
+    # and passed in explicitly (no process-global state is patched).
     link = ExecutionLink(window=cfg.perception_window)
-    execution = link.execute(decision, forward, regime_backend=cfg.regime_backend, cfg=cfg.micro)
-    baselines = _baselines(forward, link, cfg.regime_backend, cfg.micro)
+    perceived = execution_link.perceive_regimes(
+        forward, window=link.window, regime_backend=cfg.regime_backend, cfg=cfg.micro)
+    execution = link.execute(decision, forward, regime_backend=cfg.regime_backend,
+                             cfg=cfg.micro, perceived=perceived)
+    baselines = _baselines(forward, link, cfg.regime_backend, cfg.micro, perceived=perceived)
 
     # 4) REFLECT — an honest, quantitative post-mortem.
     reflection = _reflect(cfg, percept, decision, execution, baselines)

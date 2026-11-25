@@ -2,6 +2,7 @@ from typing import Annotated
 
 from langchain_core.tools import tool
 
+from kairos.reasoning.dataflows.as_of import clamp_date
 from kairos.reasoning.dataflows.market_data_validator import build_verified_market_snapshot
 
 
@@ -20,4 +21,5 @@ def get_verified_market_snapshot(
     price levels, Bollinger bands, RSI, MACD, moving averages, support /
     resistance, or historical comparisons, and treat it as the source of truth.
     """
-    return build_verified_market_snapshot(symbol, curr_date, look_back_days)
+    # Bypasses route_to_vendor, so apply the run's trade-date cap here too.
+    return build_verified_market_snapshot(symbol, clamp_date(curr_date), look_back_days)

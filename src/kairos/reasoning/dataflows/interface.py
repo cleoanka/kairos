@@ -1,5 +1,6 @@
 import logging
 
+from . import as_of as _as_of
 from .alpha_vantage import (
     get_balance_sheet as get_alpha_vantage_balance_sheet,
     get_cashflow as get_alpha_vantage_cashflow,
@@ -143,6 +144,55 @@ VENDOR_METHODS = {
     },
 }
 
+# Date arguments of each routed method as (position, name), in the tool-wrapper
+# call order every vendor implementation shares. ``route_to_vendor`` caps each of
+# them at the run's trade date (see ``as_of``), whatever date the LLM passed.
+DATE_ARGS = {
+    "get_stock_data": ((1, "start_date"), (2, "end_date")),
+    "get_indicators": ((2, "curr_date"),),
+    "get_fundamentals": ((1, "curr_date"),),
+    "get_balance_sheet": ((2, "curr_date"),),
+    "get_cashflow": ((2, "curr_date"),),
+    "get_income_statement": ((2, "curr_date"),),
+    "get_news": ((1, "start_date"), (2, "end_date")),
+    "get_global_news": ((0, "curr_date"),),
+    "get_macro_indicators": ((1, "curr_date"),),
+}
+
+# Methods whose vendors only serve *current* data, with no way to ask "as of
+# date X": refused in a historical run rather than leaking today's values.
+CURRENT_ONLY_METHODS = {
+    "get_fundamentals": "The fundamentals snapshot (valuation, ratios, 52-week range)",
+    "get_insider_transactions": "Insider transaction history (no date filter)",
+    "get_prediction_markets": "Live prediction-market probabilities",
+}
+
+
+def _apply_run_as_of(method: str, args: tuple, kwargs: dict):
+    """Enforce the registered run's trade date on a vendor call.
+
+    Returns ``(args, kwargs, None)`` with every date argument capped at the trade
+    date, or ``(None, None, sentinel)`` when the call cannot be made point-in-time
+    for this run. A no-op when no run is registered."""
+    if not _as_of.run_registered():
+        return args, kwargs, None
+    if method in CURRENT_ONLY_METHODS and _as_of.is_historical():
+        return None, None, _as_of.not_point_in_time(CURRENT_ONLY_METHODS[method])
+    if _as_of.get_run_as_of() is None:
+        # The run has no calendar trade date, so no vendor date can be bounded.
+        return None, None, _as_of.not_point_in_time(f"Vendor data ({method})")
+    args = list(args)
+    kwargs = dict(kwargs)
+    for pos, name in DATE_ARGS.get(method, ()):
+        if name in kwargs:
+            kwargs[name] = _as_of.clamp_date(kwargs[name])
+        elif pos < len(args):
+            args[pos] = _as_of.clamp_date(args[pos])
+        else:
+            kwargs[name] = _as_of.clamp_date(None)
+    return tuple(args), kwargs, None
+
+
 def get_category_for_method(method: str) -> str:
     """Get the category that contains the specified method."""
     for category, info in TOOLS_CATEGORIES.items():
@@ -176,6 +226,10 @@ def route_to_vendor(method: str, *args, **kwargs):
 
     all_available_vendors = list(VENDOR_METHODS[method].keys())
 
+    args, kwargs, refused = _apply_run_as_of(method, args, kwargs)
+    if refused is not None:
+        return refused
+
     # The configured vendor list IS the chain: we do NOT silently fall back to
     # vendors the user did not choose (#988/#289) — that returned data from an
     # unexpected source and caused cross-vendor inconsistencies. For multi-vendor
@@ -193,6 +247,7 @@ def route_to_vendor(method: str, *args, **kwargs):
         vendor_chain = all_available_vendors
 
     last_no_data: NoMarketDataError | None = None
+    last_rate_limit: VendorRateLimitError | None = None
     first_error: Exception | None = None
     for vendor in vendor_chain:
         vendor_impl = VENDOR_METHODS[method][vendor]
@@ -200,9 +255,10 @@ def route_to_vendor(method: str, *args, **kwargs):
 
         try:
             return impl_func(*args, **kwargs)
-        except VendorRateLimitError:
+        except VendorRateLimitError as e:
             logger.warning("Vendor %r rate-limited for %s; trying next vendor.", vendor, method)
-            continue
+            last_rate_limit = e  # Throttled, not absent — remember it so an all-throttled
+            continue             # chain reports "rate-limited" instead of "no vendor".
         except VendorNotConfiguredError as e:
             logger.warning("Vendor %r not configured for %s; trying next vendor.", vendor, method)
             if first_error is None:
@@ -258,5 +314,13 @@ def route_to_vendor(method: str, *args, **kwargs):
                 f"({first_error}). Proceed without it; do not fabricate values."
             )
         raise first_error
+
+    # Every vendor in the chain was throttled (no data gap, no other error). The
+    # vendors ARE available and configured — surface the actionable rate-limit
+    # cause so the operator/agent backs off or adds a key, instead of the
+    # misleading "no vendor" verdict that hides why the call failed (#993).
+    if last_rate_limit is not None:
+        logger.warning("All vendors rate-limited for %s: %s", method, last_rate_limit)
+        raise last_rate_limit
 
     raise RuntimeError(f"No available vendor for '{method}'")
